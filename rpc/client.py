@@ -1,20 +1,34 @@
-import socket
-from rpc.connection import RPCConnection
 from rpc.message import RPCRequest, RPCResponse, encode_message, decode_response
+from rpc.connection import RPCConnection
+import socket
+from typing import Optional
 
 class RPCClient:
-    def __init__(self):
+    def __init__(self, host: Optional[str] = None, port: Optional[int] = None):
+        self.host = host
+        self.port = port
         self._connection = None
 
-    def call(self, host: str, port: int, request: RPCRequest, timeout_ms: int = 2000, reuse_connection: bool = False) -> RPCResponse:
+    def call(self, *args, timeout_ms: int = 2000, reuse_connection: bool = False) -> RPCResponse:
+        # Case 1: call(host, port, request) where request is RPCRequest
+        if len(args) == 3 and isinstance(args[2], RPCRequest):
+            host, port, request = args
+        # Case 2: call(method, params) where host/port were provided in __init__
+        elif len(args) == 2 and self.host and self.port:
+            host, port, request = self.host, self.port, RPCRequest(args[0], args[1])
+        # Case 3: call(host, port, method, params)
+        elif len(args) == 4:
+            host, port, method, params = args
+            request = RPCRequest(method, params)
+        else:
+            raise TypeError(f"Unsupported arguments for call(): {args}")
+
         if reuse_connection and self._connection:
             try:
-                self._send_and_recv(request, timeout_ms)
-                return self._last_response
+                return self._send_and_recv(self._connection, request, timeout_ms)
             except Exception:
-                self._connection = None # Reset connection on error
+                self._connection = None
 
-        # New connection
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(timeout_ms / 1000.0)
         try:
@@ -29,19 +43,23 @@ class RPCClient:
             return res
         except Exception as e:
             sock.close()
-            # Map to a generic response for consistency, though the spec mentions client-side error codes
             return RPCResponse(ok=False, error={"code": "CONNECTION_ERROR", "message": str(e)})
 
-    def _send_and_recv(self, conn_or_self, request: RPCRequest, timeout_ms: int):
-        conn = conn_or_self if isinstance(conn_or_self, RPCConnection) else self._connection
+    def _send_and_recv(self, conn: RPCConnection, request: RPCRequest, timeout_ms: int) -> RPCResponse:
         conn.send_frame(encode_message(request))
         body = conn.recv_frame()
         if body is None:
             raise ConnectionError("Connection closed by server")
-        self._last_response = decode_response(body)
-        return self._last_response
+        return decode_response(body)
 
     def close(self):
         if self._connection:
             self._connection.close()
             self._connection = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
