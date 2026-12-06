@@ -7,13 +7,14 @@ from rpc.client import RPCClient
 from rpc.message import RPCRequest, RPCResponse
 from rpc.frame import VERSION, MAX_FRAME_SIZE
 
+
 class TestRPC(unittest.TestCase):
     def setUp(self):
         self.host = "127.0.0.1"
         self.port = 12345
         self.server = RPCServer(self.host, self.port)
-        self.server.running = True # Simplified for testing
-        
+        self.server.running = True  # Simplified for testing
+
     def tearDown(self):
         self.server.shutdown()
 
@@ -29,6 +30,7 @@ class TestRPC(unittest.TestCase):
         res = client.call(self.host, self.port, req)
         self.assertTrue(res.ok)
         self.assertEqual(res.result["service"], "test")
+        client.close()
 
     def test_reuse_connection(self):
         self.server.start(self.simple_handler)
@@ -43,32 +45,41 @@ class TestRPC(unittest.TestCase):
     def test_bad_version(self):
         self.server.start(self.simple_handler)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.connect((self.host, self.port))
-        # Send bad version: 2 instead of 1
-        sock.sendall(b'\x02\x00\x00\x00\x00')
-        # Expect error response and closure
-        res_bytes = sock.recv(1024)
-        self.assertIn(b"UNSUPPORTED_VERSION", res_bytes)
-        # Should be closed
-        self.assertEqual(sock.recv(1024), b'')
-        sock.close()
+        try:
+            sock.connect((self.host, self.port))
+            # Send unsupported version byte (3 is neither v1 nor v2)
+            sock.sendall(b'\x03\x00\x00\x00\x00')
+            res_bytes = sock.recv(1024)
+            self.assertIn(b"UNSUPPORTED_VERSION", res_bytes)
+            # Server closes connection after replying
+            try:
+                self.assertEqual(sock.recv(1024), b'')
+            except ConnectionResetError:
+                pass
+        finally:
+            sock.close()
 
     def test_frame_too_large(self):
         self.server.start(self.simple_handler)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.connect((self.host, self.port))
-        # Send length > 1MiB
-        sock.sendall(b'\x01\x00\x11\x00\x00') # 1126400 bytes
-        res_bytes = sock.recv(1024)
-        self.assertIn(b"FRAME_TOO_LARGE", res_bytes)
-        self.assertEqual(sock.recv(1024), b'')
-        sock.close()
+        try:
+            sock.connect((self.host, self.port))
+            # Send length > 1MiB
+            sock.sendall(b'\x01\x00\x11\x00\x00')  # 1126400 bytes
+            res_bytes = sock.recv(1024)
+            self.assertIn(b"FRAME_TOO_LARGE", res_bytes)
+            try:
+                self.assertEqual(sock.recv(1024), b'')
+            except ConnectionResetError:
+                pass
+        finally:
+            sock.close()
 
     def test_partial_reads_and_multiple_frames(self):
         self.server.start(self.simple_handler)
         client = RPCClient()
         req = RPCRequest("ping", {})
-        
+
         # Test multiple calls on one connection (implicitly tests multiple frames)
         res1 = client.call(self.host, self.port, req, reuse_connection=True)
         res2 = client.call(self.host, self.port, req, reuse_connection=True)
@@ -79,17 +90,24 @@ class TestRPC(unittest.TestCase):
     def test_concurrent_clients(self):
         self.server.start(self.simple_handler)
         results = []
+
         def worker():
             client = RPCClient()
-            res = client.call(self.host, self.port, RPCRequest("ping", {}))
-            results.append(res.ok)
-            
+            try:
+                res = client.call(self.host, self.port, RPCRequest("ping", {}))
+                results.append(res.ok)
+            finally:
+                client.close()
+
         threads = [threading.Thread(target=worker) for _ in range(20)]
-        for t in threads: t.start()
-        for t in threads: t.join()
-        
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
         self.assertEqual(len(results), 20)
         self.assertTrue(all(results))
+
 
 if __name__ == "__main__":
     unittest.main()

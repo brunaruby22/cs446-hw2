@@ -1,91 +1,102 @@
-from typing import List, Optional
 from threading import Lock
-from client.circuit_breaker import CircuitBreaker, BreakerState
+from typing import Dict, List, Optional, Tuple
+from client.circuit_breaker import BreakerState, CircuitBreaker
+
 
 class LoadBalancer:
     def __init__(self, strategy: str):
         self.strategy = strategy
-        self.instances = [] # List of (instance_id, host, port, CircuitBreaker)
-        self.active_attempts = {} # instance_id -> count
+        # List of (instance_id, host, port, CircuitBreaker)
+        self.instances: List[Tuple[str, str, int, CircuitBreaker]] = []
+        self.active_attempts: Dict[str, int] = {}
         self.rr_index = 0
         self.lock = Lock()
 
-    def update_instances(self, new_instances_data: List[dict], threshold: int, reset_ms: int, success_threshold: int):
+    def get_instance_ids(self) -> List[str]:
         with self.lock:
-            # Sort by instance_id ascending
-            sorted_data = sorted(new_instances_data, key=lambda x: x['instance_id'])
-            
-            current_ids = {inst[0] for inst in self.instances}
-            new_ids = {item['instance_id'] for item in sorted_data}
-            
-            # Remove gone instances
-            self.instances = [inst for inst in self.instances if inst[0] in new_ids]
-            self.active_attempts = {iid: count for iid, count in self.active_attempts.items() if iid in new_ids}
-            
-            # Add new instances
+            return [inst[0] for inst in self.instances]
+
+    def update_instances(
+        self,
+        new_instances_data: List[dict],
+        threshold: int,
+        reset_ms: int,
+        success_threshold: int,
+    ) -> List[str]:
+        with self.lock:
+            sorted_data = sorted(new_instances_data, key=lambda x: x["instance_id"])
+            existing_map = {inst[0]: inst for inst in self.instances}
+            new_ids = [item["instance_id"] for item in sorted_data]
+            new_id_set = set(new_ids)
+
+            updated: List[Tuple[str, str, int, CircuitBreaker]] = []
             for item in sorted_data:
-                iid = item['instance_id']
-                if iid not in current_ids:
+                iid = item["instance_id"]
+                host = item["host"]
+                port = item["port"]
+                if iid in existing_map:
+                    _, _, _, breaker = existing_map[iid]
+                    breaker.threshold = threshold
+                    breaker.reset_ms = reset_ms
+                    breaker.success_threshold = success_threshold
+                    updated.append((iid, host, port, breaker))
+                else:
                     breaker = CircuitBreaker(threshold, reset_ms, success_threshold)
-                    self.instances.append((iid, item['host'], item['port'], breaker))
+                    updated.append((iid, host, port, breaker))
                     self.active_attempts[iid] = 0
-            
-            # Re-sort to maintain ascending instance_id
-            self.instances.sort(key=lambda x: x[0])
-            
-            # Ensure rr_index is within bounds after instances list changes
+
+            self.active_attempts = {
+                iid: count for iid, count in self.active_attempts.items() if iid in new_id_set
+            }
+            self.instances = updated
+
             if len(self.instances) > 0:
                 self.rr_index %= len(self.instances)
             else:
                 self.rr_index = 0
-            
-            # Optional: if the number of instances changed, it might be a good idea to reset RR index,
-            # but not strictly required by spec. Let's keep it as is to avoid jumping around.
 
-    def choose_instance(self) -> Optional[tuple]:
+            return [inst[0] for inst in self.instances]
+
+    def choose_instance(self) -> Optional[Tuple[str, str, int, CircuitBreaker, BreakerState]]:
         with self.lock:
-            eligible = [inst for inst in self.instances if inst[3].allow_attempt()]
-            if not eligible:
-                return None
-            
-            if self.strategy == "round_robin":
-                # Round robin needs to consider the whole list, but only pick eligible
-                # We MUST use self.instances for RR, not the filtered 'eligible' list,
-                # to ensure we cycle through all known instances.
-                for i in range(len(self.instances)):
-                    idx = (self.rr_index + i) % len(self.instances)
-                    inst = self.instances[idx]
-                    if inst[3].allow_attempt():
-                        # The state check for HALF_OPEN is a restriction on concurrent attempts.
-                        # If we are round-robbing, we should still try other instances if this one is saturated.
-                        if inst[3].state == BreakerState.HALF_OPEN and self.active_attempts[inst[0]] >= 1:
-                            continue
-                        
-                        self.rr_index = (idx + 1) % len(self.instances)
-                        self.active_attempts[inst[0]] += 1
-                        return inst
+            n = len(self.instances)
+            if n == 0:
                 return None
 
-            elif self.strategy == "least_connections":
-                # Eligible and if HALF_OPEN, count must be < 1
+            if self.strategy == "round_robin":
+                start_idx = self.rr_index % n
+                for offset in range(n):
+                    idx = (start_idx + offset) % n
+                    iid, host, port, breaker = self.instances[idx]
+                    active = self.active_attempts.get(iid, 0)
+                    if breaker.can_attempt(active):
+                        state_before = breaker.state
+                        breaker.mark_attempt_started(active)
+                        self.rr_index = (idx + 1) % n
+                        self.active_attempts[iid] = active + 1
+                        return (iid, host, port, breaker, state_before)
+                return None
+
+            if self.strategy == "least_connections":
                 candidates = []
-                for inst in eligible:
-                    iid = inst[0]
-                    if inst[3].state == BreakerState.HALF_OPEN and self.active_attempts[iid] >= 1:
-                        continue
-                    candidates.append(inst)
-                
+                for idx, (iid, host, port, breaker) in enumerate(self.instances):
+                    active = self.active_attempts.get(iid, 0)
+                    if breaker.can_attempt(active):
+                        candidates.append((active, idx, iid, host, port, breaker))
+
                 if not candidates:
                     return None
-                
-                # Pick one with minimum active_attempts. Ties broken by instance_id (implied by sorting)
-                best = min(candidates, key=lambda x: self.active_attempts[x[0]])
-                self.active_attempts[best[0]] += 1
-                return best
-            
+
+                candidates.sort(key=lambda item: (item[0], item[1]))
+                active, _, iid, host, port, breaker = candidates[0]
+                state_before = breaker.state
+                breaker.mark_attempt_started(active)
+                self.active_attempts[iid] = active + 1
+                return (iid, host, port, breaker, state_before)
+
             return None
 
     def release_instance(self, instance_id: str):
         with self.lock:
             if instance_id in self.active_attempts:
-                self.active_attempts[instance_id] -= 1
+                self.active_attempts[instance_id] = max(0, self.active_attempts[instance_id] - 1)
