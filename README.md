@@ -29,16 +29,38 @@ Commit your work before you pull.
 
 ## How to run
 
-*Write how to start the registry, the stats instances, and the client, on your computer and on GCP.*
+Run commands from the repository root with Python 3.10+ (python on Windows or python3 on Linux/GCP).
+
+### On your computer (local)
+
+Start the registry:
+
+python -m registry --host 127.0.0.1 --port 8000 --ttl-ms 6000
+
+Start stats service instances (each in its own terminal):
+
+python -m services.stats --registry 127.0.0.1:8000 --host 127.0.0.1 --port 9000 --advertise-host 127.0.0.1 --advertise-port 9000
+python -m services.stats --registry 127.0.0.1:8000 --host 127.0.0.1 --port 9001 --advertise-host 127.0.0.1 --advertise-port 9001
+
+Run the client (call for a single request or load for multiple requests):
+
+python -m client call --registry 127.0.0.1:8000 sum 1 2 3.5
+python -m client load --registry 127.0.0.1:8000 --strategy round_robin --requests 100 --concurrency 4 avg 1 2 3 4
+
+On GCP
+
+Start the registry and stats instances on your GCP VMs listening on 0.0.0.0 with --advertise-host set to each VM's reachable address, then run the client from your local machine pointed at --registry <HOST>:<PORT> (see DEPLOYMENT.md for details).
 
 ## How to run the tests
 
-*Write how to run your own tests in `tests/`.*
+Run all tests from the repository root (use python on Windows or python3 on Linux/GCP):
+
+python -m unittest discover tests
 
 ## Status
 
-*Write what works and what does not, as of this submission.*
+Working: Protocol v2 framing (request_id and deadline_ms), deadline enforcement on stats.compute, backward compatibility for v1 requests on servers, registry registration/heartbeats/expiry/lookup, stats operations (sum, avg, min, max, multiply), client load balancing (round_robin and least_connections), retries with exponential backoff, circuit breakers, call and load commands, event logging, and all 32 tests in tests/.
 
 ## Author
 
-*Your name, and whether you are in CS446 or CS646.*
+Bruna Ruby Andreotti, CS446
